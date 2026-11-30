@@ -614,6 +614,9 @@ export default function RecordingsPageClient() {
       }
     } catch (error) {
       console.error('Auto-transcription error:', error)
+      setSelectedRecording(current => current && current.id === newRecording.id && current.status === 'generating'
+        ? { ...current, status: 'recorded', title: title || 'Untitled Recording' } : current)
+      alert(error instanceof Error ? error.message : 'Failed to transcribe recording')
       // Reset status on failure
       await supabase
         .from('diffuse_recordings')
@@ -1153,6 +1156,10 @@ export default function RecordingsPageClient() {
       }
     } catch (error) {
       console.error('Error transcribing:', error)
+      await supabase.from('diffuse_recordings').update({ status: 'recorded' })
+        .eq('id', recording.id).eq('status', 'generating')
+      setSelectedRecording(current => current && current.id === recording.id && current.status === 'generating'
+        ? { ...current, status: 'recorded' } : current)
       alert(error instanceof Error ? error.message : 'Failed to transcribe recording')
       fetchRecordings()
     } finally {
