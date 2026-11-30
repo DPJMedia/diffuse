@@ -1,19 +1,19 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { AssemblyAI } from 'assemblyai'
-import { createClient } from '@/lib/supabase/server'
+import type { SupabaseClient } from '@supabase/supabase-js'
+import { providerError, TranscriptionError } from '@/lib/transcription-errors'
 import { checkRateLimit, getRateLimitHeaders } from '@/lib/security/rate-limit'
 import { requireAuth, requireRecordingOwnership, unauthorizedResponse, forbiddenResponse } from '@/lib/security/authorization'
-import { validateSchema, validateRecordingId, validateAudioUrl, validateTranscription, validateRecordingTitle } from '@/lib/security/validation'
+import { validateSchema, validateRecordingId, validateAudioUrl, validateRecordingTitle } from '@/lib/security/validation'
 
 // Increase timeout for long audio files (up to 5 minutes)
-// Note: Vercel Pro required for >60s, Vercel Hobby max is 10s
 export const maxDuration = 300
 
 // Lazy init: read env at request time so build succeeds without ASSEMBLYAI_API_KEY
 function getAssemblyAIClient(): AssemblyAI {
   const apiKey = process.env.ASSEMBLYAI_API_KEY
   if (!apiKey) {
-    throw new Error('ASSEMBLYAI_API_KEY environment variable is required')
+    throw new TranscriptionError('Transcription is not configured. Please contact an administrator.', 'TRANSCRIPTION_NOT_CONFIGURED')
   }
   return new AssemblyAI({ apiKey })
 }
@@ -342,6 +342,7 @@ function generateTitleFallback(transcriptionText: string | null): string {
 }
 
 export async function POST(request: NextRequest) {
+  let recovery: { recordingId: string; supabase: SupabaseClient } | undefined
   try {
     // Rate limiting - expensive operation
     const rateLimitResponse = await checkRateLimit(request, 'expensive')
@@ -406,14 +407,13 @@ export async function POST(request: NextRequest) {
     if (recordingId) {
       try {
         await requireRecordingOwnership(recordingId, user.id, supabase)
+        recovery = { recordingId, supabase }
       } catch (error: any) {
         return forbiddenResponse(error.message)
       }
     }
 
     console.log('Starting transcription' + (recordingId ? ` for recording: ${recordingId}` : ' for file upload'))
-    console.log('Audio URL:', audioUrl.substring(0, 100) + '...')
-    console.log('Full audio URL for debugging:', audioUrl)
 
     const assemblyai = getAssemblyAIClient()
     // Transcribe with Universal-3 Pro (newest, most accurate), falling back to Universal-2 for
@@ -483,18 +483,7 @@ export async function POST(request: NextRequest) {
     console.log('AssemblyAI processing complete')
 
     if (transcript.status === 'error') {
-      console.error('AssemblyAI transcription error:', transcript.error)
-      // Reset status back to 'recorded' on failure (only if this is a recording)
-      if (recordingId) {
-        await supabase
-          .from('diffuse_recordings')
-          .update({ status: 'recorded' })
-          .eq('id', recordingId)
-      }
-      return NextResponse.json(
-        { error: transcript.error || 'Transcription failed' },
-        { status: 500 }
-      )
+      throw providerError(new Error(transcript.error || 'Transcription failed'))
     }
 
     // Build transcription text and utterances (for speaker diarization / "Who is this?" flow)
@@ -594,14 +583,12 @@ export async function POST(request: NextRequest) {
           ...(durationSeconds != null && durationSeconds > 0 ? { duration: durationSeconds } : {}),
         })
         .eq('id', recordingId)
-        .select()
+        .select('id')
+        .single()
 
-      if (updateError) {
+      if (updateError || !updateData) {
         console.error('Error saving transcription:', updateError)
-        return NextResponse.json(
-          { error: 'Failed to save transcription' },
-          { status: 500 }
-        )
+        throw new TranscriptionError('The transcript could not be saved. Please try again.', 'TRANSCRIPTION_SAVE_FAILED', 500)
       }
       
       console.log('Transcription saved successfully:', updateData ? 'Updated' : 'No rows returned')
@@ -623,30 +610,25 @@ export async function POST(request: NextRequest) {
     })
 
     return response
-  } catch (error: any) {
-    console.error('Transcription error:', error)
-    
-    // Don't expose internal error details
-    if (error.message && (error.message.includes('Unauthorized') || error.message.includes('Forbidden'))) {
-      return NextResponse.json(
-        { error: error.message },
-        { status: error.message.includes('Unauthorized') ? 401 : 403 }
-      )
+  } catch (error: unknown) {
+    const failure = error instanceof TranscriptionError ? error : providerError(error)
+    // Log a diagnostic code, never provider bodies containing signed URLs or credentials.
+    console.error('Transcription error:', failure.code)
+    if (recovery) {
+      try {
+        const { error: resetError } = await recovery.supabase
+          .from('diffuse_recordings')
+          .update({ status: 'recorded' })
+          .eq('id', recovery.recordingId)
+          .eq('status', 'generating')
+        if (resetError) console.error('Could not reset recording:', resetError.code)
+      } catch {
+        console.error('Could not reset recording status')
+      }
     }
-    
-    // Provide safe error messages
-    let errorMessage = 'Internal server error'
-    
-    if (error.message?.includes('timeout') || error.message?.includes('TIMEOUT')) {
-      errorMessage = 'Transcription timed out. The audio file may be too long. Try a shorter file or contact support.'
-    } else if (error.message?.includes('Invalid audio')) {
-      errorMessage = 'Invalid audio file. Please ensure the file is a valid MP3, WAV, or M4A file.'
-    }
-    
     return NextResponse.json(
-      { error: errorMessage },
-      { status: 500 }
+      { error: failure.message, code: failure.code },
+      { status: failure.status }
     )
   }
 }
-
